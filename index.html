@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Google AI Studio TTS（Single · Kore）一键播放与下载</title>
+  <style>
+    :root { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans SC", Arial, sans-serif; }
+    body { max-width: 900px; margin: 40px auto; padding: 0 16px; }
+    h1 { font-size: 1.5rem; margin-bottom: .25rem; }
+    .card { border: 1px solid #e5e7eb; border-radius: 12px; padding: 16px; margin: 16px 0; }
+    label { font-weight: 600; display: block; margin: 10px 0 6px; }
+    input[type="text"], textarea, select {
+      width: 100%; padding: 10px 12px; border: 1px solid #cbd5e1; border-radius: 10px; font-size: 14px;
+    }
+    textarea { min-height: 140px; resize: vertical; }
+    .row { display: flex; gap: 12px; flex-wrap: wrap; }
+    .row > * { flex: 1 1 260px; }
+    button {
+      appearance: none; border: none; background: #111827; color: #fff; padding: 12px 16px; border-radius: 10px;
+      font-weight: 700; cursor: pointer;
+    }
+    button.secondary { background: #374151; }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    .hint { color: #6b7280; font-size: 12px; }
+    audio { width: 100%; margin-top: 10px; }
+    .badge { display:inline-block; background:#eef2ff; color:#3730a3; font-weight:700; padding:2px 8px; border-radius:999px; font-size:12px; }
+  </style>
+</head>
+<body>
+  <h1>Google AI Studio TTS <span class="badge">Single · Kore</span></h1>
+  <p class="hint">在下方粘贴你的 Google AI Studio API Key，输入文本后点击「生成语音」。生成后可直接播放，也能下载 WAV 文件。</p>
+
+  <div class="card">
+    <label>API Key（仅本地使用，生产环境请改为服务端代理）</label>
+    <input id="apiKey" type="text" placeholder="AIza...（你的 Google AI Studio API Key）" />
+
+    <div class="row">
+      <div>
+        <label>模型</label>
+        <select id="model">
+          <option value="gemini-2.5-pro-preview-tts" selected>gemini-2.5-pro-preview-tts (推荐)</option>
+          <option value="gemini-2.5-flash-preview-tts">gemini-2.5-flash-preview-tts</option>
+        </select>
+        <div class="hint">若 Pro 预览未开通，请切换到 Flash 版本。两者都支持 TTS 与 Kore 声线。<br/>
+          输出为 24kHz/16-bit/mono PCM，将在前端封装为 WAV。:contentReference[oaicite:1]{index=1}
+        </div>
+      </div>
+      <div>
+        <label>Voice（固定：Kore）</label>
+        <input type="text" value="Kore" disabled />
+        <div class="hint">官方预置声线名：Kore。可按需换成其它预置 voiceName。:contentReference[oaicite:2]{index=2}</div>
+      </div>
+    </div>
+
+    <label>要转换的文本</label>
+    <textarea id="text" placeholder="例如：用温暖而自然的语气朗读下面这段文字……"></textarea>
+
+    <div class="row" style="align-items:center">
+      <div>
+        <button id="genBtn">生成语音</button>
+        <button id="dlBtn" class="secondary" disabled>下载 WAV</button>
+      </div>
+      <div class="hint">生成时将调用 REST 接口
+        <code>/v1beta/models/{model}:generateContent</code>，并设置 <code>responseModalities=["AUDIO"]</code> 与 <code>voiceName="Kore"</code>。:contentReference[oaicite:3]{index=3}
+      </div>
+    </div>
+
+    <audio id="player" controls></audio>
+  </div>
+
+  <script>
+    const genBtn = document.getElementById('genBtn');
+    const dlBtn  = document.getElementById('dlBtn');
+    const player = document.getElementById('player');
+
+    let lastBlob = null;
+
+    // 把 16-bit PCM（LE，24kHz，mono）封装为 WAV Blob
+    function pcm16ToWavBlob(pcmUint8, sampleRate = 24000, numChannels = 1) {
+      const bytesPerSample = 2; // 16-bit
+      const dataLength = pcmUint8.byteLength;
+      const blockAlign = numChannels * bytesPerSample;
+      const byteRate = sampleRate * blockAlign;
+      const headerSize = 44;
+
+      const buffer = new ArrayBuffer(headerSize + dataLength);
+      const view = new DataView(buffer);
+
+      // 写入 RIFF/WAVE 头
+      function writeString(offset, str) { for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i)); }
+
+      writeString(0, 'RIFF');
+      view.setUint32(4, 36 + dataLength, true);
+      writeString(8, 'WAVE');
+      writeString(12, 'fmt ');
+      view.setUint32(16, 16, true);        // Subchunk1Size (PCM)
+      view.setUint16(20, 1, true);         // AudioFormat (1 = PCM)
+      view.setUint16(22, numChannels, true);
+      view.setUint32(24, sampleRate, true);
+      view.setUint32(28, byteRate, true);
+      view.setUint16(32, blockAlign, true);
+      view.setUint16(34, bytesPerSample * 8, true); // BitsPerSample
+      writeString(36, 'data');
+      view.setUint32(40, dataLength, true);
+
+      // PCM 数据
+      new Uint8Array(buffer, headerSize).set(new Uint8Array(pcmUint8));
+      return new Blob([buffer], { type: 'audio/wav' });
+    }
+
+    async function tts() {
+      const apiKey = document.getElementById('apiKey').value.trim();
+      const text = document.getElementById('text').value.trim();
+      const model = document.getElementById('model').value;
+
+      if (!apiKey) { alert('请先填写 API Key'); return; }
+      if (!text) { alert('请输入要转换的文本'); return; }
+
+      genBtn.disabled = true; genBtn.textContent = '生成中…';
+      dlBtn.disabled = true; player.src = ''; lastBlob = null;
+
+      try {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+
+        const body = {
+          contents: [{ parts: [{ text }] }],
+          generationConfig: {
+            responseModalities: ["AUDIO"],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: "Kore" } // 单人声线：Kore
+              }
+            }
+          },
+          // 明确放在顶层也可以（与 generationConfig 内一致，兼容不同示例风格）
+          model
+        };
+
+        const resp = await fetch(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey
+          },
+          body: JSON.stringify(body)
+        });
+
+        if (!resp.ok) {
+          const errText = await resp.text();
+          throw new Error(`HTTP ${resp.status}: ${errText}`);
+        }
+
+        const json = await resp.json();
+
+        // 取回 base64 的 PCM 数据（s16le，24kHz，mono）
+        const b64 = json?.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+        if (!b64) throw new Error('未收到音频数据。');
+
+        const pcm = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+        const wavBlob = pcm16ToWavBlob(pcm.buffer, 24000, 1);
+        lastBlob = wavBlob;
+
+        const urlObj = URL.createObjectURL(wavBlob);
+        player.src = urlObj;
+        player.play().catch(()=>{ /* 静默处理自动播放限制 */ });
+
+        dlBtn.disabled = false;
+      } catch (e) {
+        console.error(e);
+        alert('生成失败：' + e.message);
+      } finally {
+        genBtn.disabled = false; genBtn.textContent = '生成语音';
+      }
+    }
+
+    function downloadWav() {
+      if (!lastBlob) return;
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(lastBlob);
+      a.download = 'tts_kore.wav';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    }
+
+    genBtn.addEventListener('click', tts);
+    dlBtn.addEventListener('click', downloadWav);
+  </script>
+</body>
+</html>
